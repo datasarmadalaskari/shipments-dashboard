@@ -11,7 +11,7 @@ Tabs:
 
 Documents: for a picked China contract, the app finds its Google Drive folder by the
 contract code and lists the files in each car's "Bill of lading" folder, or its invoices
-(CI&PL / PI). Needs gcp_service_account, and the Drive folder must be shared with that
+(files named CI&PL). Needs gcp_service_account, and the Drive folder must be shared with that
 service account.
 """
 
@@ -33,7 +33,7 @@ REFRESH_HOUR = 8       # 08:00 Amman time
 VINS_DEFAULT_YEAR = "2026"   # the VINs tab opens on the new cars of this year
 DOC_KINDS = ["Bill of lading", "Invoice"]
 BL_FOLDER_NAMES = {"bill of lading", "البوليصة"}   # one such folder per car
-INVOICE_RE = re.compile(r"CI\s*&\s*PL|INVOICE|\bPI\b|\bCI\b", re.I)
+INVOICE_RE = re.compile(r"CI\s*&\s*PL", re.I)   # the invoice files are named CI&PL
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
 STATUS_ORDER = ["Loaded", "Delivered", "Other"]
