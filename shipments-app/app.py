@@ -347,7 +347,9 @@ def contract_labels(table, contract_col, tokens):
         mask = contract_col.map(lambda c, t=tok: t in [x.strip() for x in c.split("&")])
         rows = table[mask]
         cars_n = int(rows["Cars"].sum())
-        models = ", ".join(sorted({m for m in rows["Model"] if m}))
+        models = sorted({re.sub(r"^\s*\d+\s*UNIT\s*-?\s*", "", m, flags=re.I).strip()
+                         for m in rows["Model"] if m})
+        models = ", ".join(m for m in models if m)
         labels[tok] = f"{tok} ({cars_n} UNIT {models})" if models else f"{tok} ({cars_n} UNIT)"
     return labels
 
