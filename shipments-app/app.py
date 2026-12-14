@@ -382,7 +382,10 @@ def contract_labels(table, contract_col, tokens):
         mask = contract_col.map(lambda c, t=tok: t in [x.strip() for x in c.split("&")])
         rows = table[mask]
         cars_n = int(rows["Cars"].sum())
-        models = ", ".join(sorted({m for m in rows["Model"] if m}))
+        models = ", ".join(sorted({
+            re.sub(r"^\s*\d+\s*UNIT\s*-?\s*", "", m, flags=re.I).strip()
+            for m in rows["Model"] if m
+        } - {""}))   # the sheet already says "36 UNIT - KIA KX1": keep only the model
         labels[tok] = f"{tok} ({cars_n} UNIT {models})" if models else f"{tok} ({cars_n} UNIT)"
     return labels
 
