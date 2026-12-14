@@ -5,9 +5,14 @@ every Saturday and Wednesday (the first visit after each refresh time pulls
 the latest file).
 
 Tabs:
-  * China Shipments  (unchanged)
+  * China Shipments  (contract filter shows cars per contract; documents per contract)
   * F-550 Shipments  (unchanged)
   * China VINs       (new: cars by China contract and booking number, VIN search)
+
+Documents: for a picked China contract, the app searches Google Drive for files
+whose names contain the contract code and one of DOC_TYPES
+(e.g. "JFEX-26-290F - Bill of Lading.pdf"). Needs gcp_service_account, and the
+Drive folder must be shared with that service account.
 """
 
 import io
@@ -26,6 +31,7 @@ TZ = ZoneInfo("Asia/Amman")
 REFRESH_DAYS = (2, 5)  # Wednesday=2, Saturday=5 (Monday=0)
 REFRESH_HOUR = 8       # 08:00 Amman time
 VINS_DEFAULT_YEAR = "2026"   # the VINs tab opens on the new cars of this year
+DOC_TYPES = ["Bill of Lading", "Invoice", "Packing List"]   # documents per contract
 
 STATUS_ORDER = ["Loaded", "Delivered", "Other"]
 STATUS_COLORS = {"Loaded": "#3b82f6", "Delivered": "#16a34a", "Other": "#dc2626"}
@@ -56,6 +62,60 @@ def last_refresh_slot(now=None):
     return now
 
 
+# ---------------------------------------------------------------- google drive
+def drive_service():
+    """Drive client using the service account (needed for documents)."""
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+
+    creds = service_account.Credentials.from_service_account_info(
+        dict(setting("gcp_service_account")),
+        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+    )
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def find_contract_docs(contract: str):
+    """Drive files for one contract: {document type: file info}."""
+    drive = drive_service()
+    safe = contract.replace("\\", "\\\\").replace("'", "\\'")
+    res = drive.files().list(
+        q=f"name contains '{safe}' and trashed = false",
+        fields="files(id,name,mimeType,webViewLink)",
+        pageSize=200,
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    found = {}
+    for f in res.get("files", []):
+        for dtype in DOC_TYPES:
+            if dtype.lower() in f["name"].lower() and dtype not in found:
+                found[dtype] = f
+    return found
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def download_drive_file(file_id: str, name: str, mime: str):
+    """Returns (bytes, file name, mime type). Google Docs/Sheets are exported as PDF."""
+    drive = drive_service()
+    if mime.startswith("application/vnd.google-apps."):
+        req = drive.files().export_media(fileId=file_id, mimeType="application/pdf")
+        name = re.sub(r"\.\w+$", "", name) + ".pdf"
+        out_mime = "application/pdf"
+    else:
+        req = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+        out_mime = mime
+    from googleapiclient.http import MediaIoBaseDownload
+
+    buf = io.BytesIO()
+    dl = MediaIoBaseDownload(buf, req)
+    done = False
+    while not done:
+        _, done = dl.next_chunk()
+    return buf.getvalue(), name, out_mime
+
+
 # ---------------------------------------------------------------- loading the workbook
 def download_workbook():
     """Returns (file bytes, when the file was last changed - or None if unknown)."""
@@ -72,15 +132,9 @@ def download_workbook():
 
     # Private file: read it with a Google service account.
     if setting("gcp_service_account"):
-        from google.oauth2 import service_account
-        from googleapiclient.discovery import build
         from googleapiclient.http import MediaIoBaseDownload
 
-        creds = service_account.Credentials.from_service_account_info(
-            dict(setting("gcp_service_account")),
-            scopes=["https://www.googleapis.com/auth/drive.readonly"],
-        )
-        drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+        drive = drive_service()
         meta = drive.files().get(fileId=file_id, fields="mimeType,modifiedTime",
                                  supportsAllDrives=True).execute()
         modified = dt.datetime.fromisoformat(meta["modifiedTime"].replace("Z", "+00:00")).astimezone(TZ)
@@ -280,6 +334,64 @@ def nb(df):
     return df["Booking #"].nunique()
 
 
+# ---------------------------------------------------------------- contracts
+def contract_tokens(contract_col):
+    return sorted({t.strip() for c in contract_col for t in c.split("&")
+                   if t.strip() not in ("", "-") and "same booking" not in t.lower()})
+
+
+def contract_labels(table, contract_col, tokens):
+    """'CONTRACT (100 UNIT KIA K3)' for every contract in the table."""
+    labels = {}
+    for tok in tokens:
+        mask = contract_col.map(lambda c, t=tok: t in [x.strip() for x in c.split("&")])
+        rows = table[mask]
+        cars_n = int(rows["Cars"].sum())
+        models = ", ".join(sorted({m for m in rows["Model"] if m}))
+        labels[tok] = f"{tok} ({cars_n} UNIT {models})" if models else f"{tok} ({cars_n} UNIT)"
+    return labels
+
+
+def contract_documents(key: str, tokens: list):
+    """Pick a contract: Drive links and downloads for its documents."""
+    if not tokens:
+        return
+    st.subheader("Documents")
+    pick = st.selectbox("Contract", tokens, index=None, key=f"{key}-docs-contract",
+                        placeholder="Pick a contract to see its documents")
+    if not pick:
+        return
+    if not setting("gcp_service_account"):
+        st.info("Documents need the Google service account in the app secrets.")
+        return
+    with st.spinner("Looking in Google Drive…"):
+        try:
+            docs = find_contract_docs(pick)
+        except Exception as e:
+            st.error(f"Couldn't search Google Drive: {e}")
+            return
+    if not docs:
+        st.info(f"No documents found in Drive for {pick}. The file names must contain the contract code.")
+        return
+
+    cols = st.columns(len(DOC_TYPES))
+    for col, dtype in zip(cols, DOC_TYPES):
+        f = docs.get(dtype)
+        with col:
+            st.markdown(f"**{dtype}**")
+            if not f:
+                st.caption("Not found in Drive")
+                continue
+            if f.get("webViewLink"):
+                st.link_button("Open in Drive", f["webViewLink"], width="stretch")
+            try:
+                data, name, mime = download_drive_file(f["id"], f["name"], f["mimeType"])
+                st.download_button("Download", data, file_name=name, mime=mime,
+                                   key=f"{key}-dl-{pick}-{dtype}", width="stretch")
+            except Exception as e:
+                st.caption(f"Download failed: {e}")
+
+
 # ---------------------------------------------------------------- page
 slot = last_refresh_slot()
 china, f550, vins, vins_full, f550_vins, china_raw, f550_raw, modified, loaded_at = load_data(slot.isoformat())
@@ -306,13 +418,15 @@ def drill_down(key: str, table: pd.DataFrame, raw: pd.DataFrame, vins_full=None)
         table = table.assign(Contract="")
     contract_col = table["Contract"].fillna("").astype(str)
     if contract_col.str.strip().ne("").any():
-        tokens = sorted({t.strip() for c in contract_col for t in c.split("&")
-                         if t.strip() not in ("", "-") and "same booking" not in t.lower()})
+        tokens = contract_tokens(contract_col)
+        labels = contract_labels(table, contract_col, tokens)
         pick_contract = st.multiselect("China contract", tokens, key=f"{key}-contract",
-                                       placeholder="All contracts")
+                                       placeholder="All contracts",
+                                       format_func=lambda t: labels[t])
         if pick_contract:
             table = table[contract_col.map(
                 lambda c: any(t.strip() in pick_contract for t in c.split("&")))]
+        contract_documents(key, tokens)
     opts = sorted(b for b in table["Booking #"].unique() if b)
     if not opts:
         st.info("No shipments match this contract.")
