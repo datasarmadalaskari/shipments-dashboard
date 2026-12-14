@@ -34,6 +34,7 @@ VINS_DEFAULT_YEAR = "2026"   # the VINs tab opens on the new cars of this year
 DOC_KINDS = ["Bill of lading", "Invoice"]
 BL_FOLDER_NAMES = {"bill of lading", "البوليصة"}   # one such folder per car
 INVOICE_RE = re.compile(r"CI\s*&\s*PL", re.I)   # the invoice files are named CI&PL
+PI_RE = re.compile(r"^\s*PI\b", re.I)   # proforma files: never shown
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
 STATUS_ORDER = ["Loaded", "Delivered", "Other"]
@@ -115,7 +116,7 @@ def contract_files(contract: str):
                     else:
                         stack.append((item["id"], f"{path} / {item['name']}", in_bl))
                     continue
-                if item["id"] in seen or item["name"].startswith("."):
+                if item["id"] in seen or item["name"].startswith(".") or PI_RE.search(item["name"]):
                     continue
                 if in_bl:
                     kind = "Bill of lading"
