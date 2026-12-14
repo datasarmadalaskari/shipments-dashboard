@@ -9,10 +9,10 @@ Tabs:
   * F-550 Shipments  (unchanged)
   * China VINs       (new: cars by China contract and booking number, VIN search)
 
-Documents: for a picked China contract, the app searches Google Drive for files
-whose names contain the contract code and one of DOC_TYPES
-(e.g. "JFEX-26-290F - Bill of Lading.pdf"). Needs gcp_service_account, and the
-Drive folder must be shared with that service account.
+Documents: for a picked China contract, the app finds its Google Drive folder by the
+contract code and lists the files in each car's "Bill of lading" folder, or its invoices
+(CI&PL / PI). Needs gcp_service_account, and the Drive folder must be shared with that
+service account.
 """
 
 import io
@@ -31,7 +31,10 @@ TZ = ZoneInfo("Asia/Amman")
 REFRESH_DAYS = (2, 5)  # Wednesday=2, Saturday=5 (Monday=0)
 REFRESH_HOUR = 8       # 08:00 Amman time
 VINS_DEFAULT_YEAR = "2026"   # the VINs tab opens on the new cars of this year
-DOC_TYPES = ["Bill of Lading", "Invoice", "Packing List"]   # documents per contract
+DOC_KINDS = ["Bill of lading", "Invoice"]
+BL_FOLDER_NAMES = {"bill of lading", "البوليصة"}   # one such folder per car
+INVOICE_RE = re.compile(r"CI\s*&\s*PL|INVOICE|\bPI\b|\bCI\b", re.I)
+FOLDER_MIME = "application/vnd.google-apps.folder"
 
 STATUS_ORDER = ["Loaded", "Delivered", "Other"]
 STATUS_COLORS = {"Loaded": "#3b82f6", "Delivered": "#16a34a", "Other": "#dc2626"}
@@ -75,24 +78,55 @@ def drive_service():
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
+def _drive_children(drive, folder_id):
+    out, token = [], None
+    while True:
+        res = drive.files().list(
+            q=f"'{folder_id}' in parents and trashed = false",
+            fields="nextPageToken, files(id,name,mimeType,webViewLink)",
+            pageSize=1000, pageToken=token,
+            supportsAllDrives=True, includeItemsFromAllDrives=True,
+        ).execute()
+        out += res.get("files", [])
+        token = res.get("nextPageToken")
+        if not token:
+            return out
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def find_contract_docs(contract: str):
-    """Drive files for one contract: {document type: file info}."""
+def contract_files(contract: str):
+    """Bill of lading and invoice files under the contract's Drive folder."""
     drive = drive_service()
     safe = contract.replace("\\", "\\\\").replace("'", "\\'")
-    res = drive.files().list(
-        q=f"name contains '{safe}' and trashed = false",
-        fields="files(id,name,mimeType,webViewLink)",
-        pageSize=200,
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True,
-    ).execute()
-    found = {}
-    for f in res.get("files", []):
-        for dtype in DOC_TYPES:
-            if dtype.lower() in f["name"].lower() and dtype not in found:
-                found[dtype] = f
-    return found
+    roots = drive.files().list(
+        q=f"name contains '{safe}' and mimeType = '{FOLDER_MIME}' and trashed = false",
+        fields="files(id,name)", pageSize=200,
+        supportsAllDrives=True, includeItemsFromAllDrives=True,
+    ).execute().get("files", [])
+    files, seen = [], set()
+    for root in roots:
+        stack = [(root["id"], root["name"], False)]   # (folder id, car path, inside a bill folder)
+        while stack:
+            fid, path, in_bl = stack.pop()
+            for item in _drive_children(drive, fid):
+                if item["mimeType"] == FOLDER_MIME:
+                    if item["name"].strip().lower() in BL_FOLDER_NAMES:
+                        stack.append((item["id"], path, True))
+                    else:
+                        stack.append((item["id"], f"{path} / {item['name']}", in_bl))
+                    continue
+                if item["id"] in seen or item["name"].startswith("."):
+                    continue
+                if in_bl:
+                    kind = "Bill of lading"
+                elif INVOICE_RE.search(item["name"]):
+                    kind = "Invoice"
+                else:
+                    continue
+                seen.add(item["id"])
+                files.append({"id": item["id"], "name": item["name"], "mime": item["mimeType"],
+                              "link": item.get("webViewLink"), "kind": kind, "car": path})
+    return sorted(files, key=lambda f: (f["car"], f["name"]))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -347,15 +381,13 @@ def contract_labels(table, contract_col, tokens):
         mask = contract_col.map(lambda c, t=tok: t in [x.strip() for x in c.split("&")])
         rows = table[mask]
         cars_n = int(rows["Cars"].sum())
-        models = sorted({re.sub(r"^\s*\d+\s*UNIT\s*-?\s*", "", m, flags=re.I).strip()
-                         for m in rows["Model"] if m})
-        models = ", ".join(m for m in models if m)
+        models = ", ".join(sorted({m for m in rows["Model"] if m}))
         labels[tok] = f"{tok} ({cars_n} UNIT {models})" if models else f"{tok} ({cars_n} UNIT)"
     return labels
 
 
 def contract_documents(key: str, tokens: list):
-    """Pick a contract: Drive links and downloads for its documents."""
+    """Pick a contract, then choose its bills of lading or its invoices."""
     if not tokens:
         return
     st.subheader("Documents")
@@ -368,30 +400,26 @@ def contract_documents(key: str, tokens: list):
         return
     with st.spinner("Looking in Google Drive…"):
         try:
-            docs = find_contract_docs(pick)
+            files = contract_files(pick)
         except Exception as e:
             st.error(f"Couldn't search Google Drive: {e}")
             return
-    if not docs:
-        st.info(f"No documents found in Drive for {pick}. The file names must contain the contract code.")
+    kind = st.radio("Show", DOC_KINDS, horizontal=True, key=f"{key}-docs-kind")
+    shown = [f for f in files if f["kind"] == kind]
+    if not shown:
+        st.info(f"No {kind.lower()} found in Drive for {pick}.")
         return
-
-    cols = st.columns(len(DOC_TYPES))
-    for col, dtype in zip(cols, DOC_TYPES):
-        f = docs.get(dtype)
-        with col:
-            st.markdown(f"**{dtype}**")
-            if not f:
-                st.caption("Not found in Drive")
-                continue
-            if f.get("webViewLink"):
-                st.link_button("Open in Drive", f["webViewLink"], width="stretch")
-            try:
-                data, name, mime = download_drive_file(f["id"], f["name"], f["mimeType"])
-                st.download_button("Download", data, file_name=name, mime=mime,
-                                   key=f"{key}-dl-{pick}-{dtype}", width="stretch")
-            except Exception as e:
-                st.caption(f"Download failed: {e}")
+    for f in shown:
+        c1, c2, c3 = st.columns([5, 1, 1])
+        c1.markdown(f"**{f['car']}**  \n{f['name']}")
+        if f["link"]:
+            c2.link_button("Open", f["link"], width="stretch")
+        try:
+            data, name, mime = download_drive_file(f["id"], f["name"], f["mime"])
+            c3.download_button("Download", data, file_name=name, mime=mime,
+                               key=f"{key}-dl-{f['id']}", width="stretch")
+        except Exception as e:
+            c3.caption(f"Download failed: {e}")
 
 
 # ---------------------------------------------------------------- page
