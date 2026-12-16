@@ -240,8 +240,37 @@ def clean_dest(v):
     return s.split(",")[0].replace(" PORT", "").strip().title()
 
 
+def _norm(s):
+    """Lowercase and no spaces: 'Booking #' and 'booking#' both become 'booking#'."""
+    return re.sub(r"\s+", "", str(s)).lower()
+
+
 def _sheet(xls, name_part):
-    return next(s for s in xls.sheet_names if name_part.lower() in s.lower())
+    key = _norm(name_part)
+    for s in xls.sheet_names:
+        if key in _norm(s):
+            return s
+    raise ValueError(f"ما لقيت شيت اسمه '{name_part}'. الشيتات الموجودة: {xls.sheet_names}")
+
+
+def find_col(df, *names):
+    """First column whose name matches one of the names (spaces and case ignored)."""
+    wanted = {_norm(n) for n in names}
+    for c in df.columns:
+        if _norm(c) in wanted:
+            return c
+    return None
+
+
+def read_table(xls, name_part):
+    """Read a sheet and find its header row (the first row within 15 that has 'Booking')."""
+    raw = pd.read_excel(xls, sheet_name=_sheet(xls, name_part), header=None)
+    for i in range(min(15, len(raw))):
+        if any("booking" in _norm(v) for v in raw.iloc[i] if not pd.isna(v)):
+            df = raw.iloc[i + 1:].copy()
+            df.columns = [re.sub(r"\s+", " ", str(v)).strip() for v in raw.iloc[i]]
+            return df.reset_index(drop=True)
+    raise ValueError(f"'{name_part}': ما لقيت سطر عنوان فيه Booking ضمن أول 15 سطر.")
 
 
 SHIP_COLUMNS = ["Status", "Cars", "Booking #", "Model", "Destination", "Shipping line",
@@ -249,31 +278,50 @@ SHIP_COLUMNS = ["Status", "Cars", "Booking #", "Model", "Destination", "Shipping
 
 
 def read_sheet(xls, name_part, line_cols):
-    name = _sheet(xls, name_part)
-    df = pd.read_excel(xls, sheet_name=name, header=0)
-    df.columns = [str(c).strip() for c in df.columns]
+    df = read_table(xls, name_part)
+    c = {
+        "booking": find_col(df, "Booking#", "Booking #", "Booking No", "Booking"),
+        "cars": find_col(df, "# cars", "#cars", "Cars"),
+        "model": find_col(df, "UNIT - MODEL", "UNIT-MODEL", "Model"),
+        "dest": find_col(df, "Destin.", "Destin", "Destination"),
+        "sail": find_col(df, "Sail Date", "Sail"),
+        "eta": find_col(df, "ETA"),
+        "dlv": find_col(df, "Delivery Date", "Delivery"),
+        "status": find_col(df, "Status"),
+        "supplier": find_col(df, "Supplier"),
+        "consignee": find_col(df, "Consignee - Tafweed", "Consignee"),
+        "contract": find_col(df, "CHINA Contract", "Contract"),
+    }
+    if c["booking"] is None or c["cars"] is None:
+        raise ValueError(f"ما لقيت عمود Booking أو # cars. الأعمدة الموجودة: {list(df.columns)}")
+
+    line_c = [x for x in (find_col(df, n) for n in line_cols) if x is not None]
+
+    def g(r, key):
+        return r.get(c[key]) if c[key] is not None else None
+
     rows = []
     for _, r in df.iterrows():
-        booking = txt(r.get("Booking#"))
-        cars = pd.to_numeric(r.get("# cars"), errors="coerce")
+        booking = txt(g(r, "booking"))
+        cars = pd.to_numeric(g(r, "cars"), errors="coerce")
         if not booking or pd.isna(cars):  # notes and parts-only lines
             continue
-        sail, eta, dlv = pdate(r.get("Sail Date")), pdate(r.get("ETA")), pdate(r.get("Delivery Date"))
+        sail, eta, dlv = pdate(g(r, "sail")), pdate(g(r, "eta")), pdate(g(r, "dlv"))
         when = next((t for t in (sail, eta, dlv) if not pd.isna(t)), pd.NaT)
-        line = next((txt(r.get(c)) for c in line_cols
-                     if c in df.columns and txt(r.get(c)) not in ("", "-") and not txt(r.get(c)).isdigit()), "")
+        line = next((txt(r.get(x)) for x in line_c
+                     if txt(r.get(x)) not in ("", "-") and not txt(r.get(x)).isdigit()), "")
         rows.append({
-            "Status": clean_status(r.get("Status")),
+            "Status": clean_status(g(r, "status")),
             "Cars": int(cars),
             "Booking #": booking,
-            "Model": txt(r.get("UNIT - MODEL")),
-            "Destination": clean_dest(r.get("Destin.")),
+            "Model": txt(g(r, "model")),
+            "Destination": clean_dest(g(r, "dest")),
             "Shipping line": line,
             "Sail date": sail,
             "ETA": eta,
-            "Supplier": txt(r.get("Supplier")).strip("- "),
-            "Consignee": txt(r.get("Consignee - Tafweed")),
-            "Contract": txt(r.get("CHINA Contract")),
+            "Supplier": txt(g(r, "supplier")).strip("- "),
+            "Consignee": txt(g(r, "consignee")),
+            "Contract": txt(g(r, "contract")),
             "Year": "No date" if pd.isna(when) else str(when.year),
         })
     return pd.DataFrame(rows, columns=SHIP_COLUMNS)
@@ -334,8 +382,8 @@ def load_data(slot_key: str):
     f550 = read_sheet(xls, "F-550 Shipments", ["SL"])
     vins, vins_full = read_vins(xls)
     f550_vins = read_f550_vins(xls)
-    china_raw = pd.read_excel(xls, sheet_name=_sheet(xls, "China Shipments"))
-    f550_raw = pd.read_excel(xls, sheet_name=_sheet(xls, "F-550 Shipments"))
+    china_raw = read_table(xls, "China Shipments")
+    f550_raw = read_table(xls, "F-550 Shipments")
     loaded_at = dt.datetime.now(TZ)
     return china, f550, vins, vins_full, f550_vins, china_raw, f550_raw, modified, loaded_at
 
@@ -475,7 +523,8 @@ def drill_down(key: str, table: pd.DataFrame, raw: pd.DataFrame, vins_full=None)
                 f"{', '.join(sorted(set(lines['Status'])))}")
     st.dataframe(lines.drop(columns=["Year"]), hide_index=True, width="stretch")
 
-    sheet_rows = raw[raw["Booking#"].map(txt) == pick].dropna(axis=1, how="all")
+    bcol = find_col(raw, "Booking#", "Booking #", "Booking No", "Booking")
+    sheet_rows = raw[raw[bcol].map(txt) == pick].dropna(axis=1, how="all")
     with st.expander("Everything in the sheet for this booking", expanded=False):
         st.dataframe(sheet_rows, hide_index=True, width="stretch")
 
@@ -493,7 +542,9 @@ def drill_down(key: str, table: pd.DataFrame, raw: pd.DataFrame, vins_full=None)
 
 def render(df: pd.DataFrame, key: str, raw: pd.DataFrame, vins_full=None):
     if df.empty:
-        st.info("No shipments found in this sheet.")
+        st.warning("ما انقرأ ولا سطر من هاد الشيت. هاي الأعمدة اللي لقيتها:")
+        st.write([str(c) for c in raw.columns])
+        st.dataframe(raw.head(5), hide_index=True)
         return
 
     years = sorted([y for y in df["Year"].unique() if y != "No date"], reverse=True)
@@ -506,7 +557,7 @@ def render(df: pd.DataFrame, key: str, raw: pd.DataFrame, vins_full=None):
         year = st.selectbox("Year", options, index=default, key=f"{key}-year")
     with c1:
         status_pick = st.segmented_control(
-            "Show", ["All"] + STATUS_ORDER, default="Loaded", key=f"{key}-status",
+            "Show", ["All"] + STATUS_ORDER, default="All", key=f"{key}-status",
         ) or "All"
 
     view = df if year == "All years" else df[df["Year"] == year]
